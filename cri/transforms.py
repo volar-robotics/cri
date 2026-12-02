@@ -35,7 +35,10 @@ def axangle2quat(pose_a):
     assert pose_a.size == 6, "Invalid axis-angle pose"
     rot_a_angle = np.linalg.norm(pose_a[3:])
     rot_a_axis = pose_a[3:]
-    rot_q = t3d.quaternions.axangle2quat(rot_a_axis, rot_a_angle)
+    if rot_a_angle == 0:
+        rot_q = np.array([1.0, 0.0, 0.0, 0.0])
+    else:
+        rot_q = t3d.quaternions.axangle2quat(rot_a_axis, rot_a_angle)
     pose_q = np.concatenate((pose_a[:3], rot_q))
     return pose_q
 
