@@ -372,6 +372,30 @@ class SyncRobot(Robot):
         self.controller.angular_speed = speed
 
     @property
+    def linear_accel(self):
+        """Returns the linear acceleration of the robot TCP (mm/s/s), for controllers that support it.
+        """
+        return self.controller.linear_accel
+
+    @linear_accel.setter
+    def linear_accel(self, accel):
+        """Sets the linear acceleration of the robot TCP (mm/s/s), for controllers that support it.
+        """
+        self.controller.linear_accel = accel
+
+    @property
+    def angular_accel(self):
+        """Returns the angular acceleration of the robot TCP (deg/s/s), for controllers that support it.
+        """
+        return self.controller.angular_accel
+
+    @angular_accel.setter
+    def angular_accel(self, accel):
+        """Sets the angular acceleration of the robot TCP (deg/s/s), for controllers that support it.
+        """
+        self.controller.angular_accel = accel
+
+    @property
     def blend_radius(self):
         """Returns the robot blend radius (mm).
         """
@@ -510,6 +534,22 @@ class AsyncRobot(Robot):
     @angular_speed.setter
     def angular_speed(self, speed):
         self.sync_robot.angular_speed = speed
+
+    @property
+    def linear_accel(self):
+        return self.sync_robot.linear_accel
+
+    @linear_accel.setter
+    def linear_accel(self, accel):
+        self.sync_robot.linear_accel = accel
+
+    @property
+    def angular_accel(self):
+        return self.sync_robot.angular_accel
+
+    @angular_accel.setter
+    def angular_accel(self, accel):
+        self.sync_robot.angular_accel = accel
 
     @property
     def blend_radius(self):
