@@ -17,10 +17,29 @@ def run_server():
         write_output_integer_register(0, 0)
     end
 
-    # initialize variables
-    PAYLOAD_MASS = 0.27
-    GRAVITY_ACCEL = [0.0, 0.0, 9.82]
+    def profile_time(distance, speed, accel):
+        # duration of a trapezoidal (or triangular, when speed is never reached) profile over distance
+        if distance * accel >= speed * speed:
+            return distance / speed + speed / accel
+        end
+        return 2 * sqrt(distance / accel)
+    end
 
+    def linear_move_time(start_pose, end_pose, v, a, w, alpha):
+        # movel has no rotational speed argument and times a rotation from v alone, so the duration is set
+        # explicitly to respect both the linear and the angular speed and acceleration limits
+        distance = point_dist(start_pose, end_pose)
+        delta = pose_trans(pose_inv(start_pose), end_pose)
+        angle = norm([delta[3], delta[4], delta[5]])
+        t_linear = profile_time(distance, v, a)
+        t_angular = profile_time(angle, w, alpha)
+        if t_angular > t_linear:
+            return t_angular
+        end
+        return t_linear
+    end
+
+    # initialize variables (payload and mounting come from the PolyScope installation)
     linear_accel = 0.05
     linear_speed = 0.05
     angular_accel = 0.05
@@ -28,8 +47,6 @@ def run_server():
     blend_radius = 0
     tcp = p[0, 0, 0, 0, 0, 0]
     
-    set_payload(PAYLOAD_MASS)
-    set_gravity(GRAVITY_ACCEL)    
     set_tcp(tcp)
     
     thread_running = False
@@ -105,21 +122,23 @@ def run_server():
                 thread_running = False
             end
 
-            # run command            
+            # run command
+            move_time = linear_move_time(get_target_tcp_pose(), pose, linear_speed, linear_accel, angular_speed, angular_accel)
             if blend_radius > 0:
                 # run command asynchronously on worker thread 
                 global worker_p = pose
                 global worker_a = linear_accel
                 global worker_v = linear_speed
+                global worker_t = move_time
                 global worker_r = blend_radius
                 thread move_linear_thread():
-                    movel(worker_p, a=worker_a, v=worker_v, r=worker_r)                
+                    movel(worker_p, a=worker_a, v=worker_v, t=worker_t, r=worker_r)
                 end
                 thread_running = True
                 worker_thread = run move_linear_thread()
             else:
                 # run command synchronously
-                movel(pose, a=linear_accel, v=linear_speed, r=blend_radius)                
+                movel(pose, a=linear_accel, v=linear_speed, t=move_time, r=blend_radius)
             end
 
             # send command complete signal to client
@@ -258,9 +277,9 @@ def run_server():
             # read return time (<0 => unspecified)
             return_time = read_input_float_register(20)
 
-            # wait for any previous worker thread to finish
+            # preempt any running worker thread so the new speed or stop takes effect at once
             if thread_running:
-                join worker_thread
+                kill worker_thread
                 thread_running = False
             end
 
@@ -297,21 +316,22 @@ def run_server():
             # read return time (<0 => unspecified)
             return_time = read_input_float_register(20)
 
-            # wait for any previous worker thread to finish
+            # preempt any running worker thread so the new speed or stop takes effect at once
             if thread_running:
-                join worker_thread
+                kill worker_thread
                 thread_running = False
             end
 
             # run command asynchronously on worker thread
             global worker_move_linear_speed = move_linear_speed
             global worker_move_linear_accel = move_linear_accel
+            global worker_move_angular_accel = angular_accel
             global worker_return_time = return_time
             thread move_linear_speed_thread():
                 if worker_return_time < 0:
-                    speedl(worker_move_linear_speed, a=worker_move_linear_accel)
+                    speedl(worker_move_linear_speed, a=worker_move_linear_accel, aRot=worker_move_angular_accel)
                 else:
-                    speedl(worker_move_linear_speed, a=worker_move_linear_accel, t=worker_return_time)
+                    speedl(worker_move_linear_speed, a=worker_move_linear_accel, t=worker_return_time, aRot=worker_move_angular_accel)
                 end
             end
             thread_running = True
@@ -324,9 +344,9 @@ def run_server():
             # read joint acceleration
             stop_joints_accel = read_input_float_register(18)
 
-            # wait for any previous worker thread to finish
+            # preempt any running worker thread so the new speed or stop takes effect at once
             if thread_running:
-                join worker_thread
+                kill worker_thread
                 thread_running = False
             end
 
@@ -340,9 +360,9 @@ def run_server():
             # read linear acceleration
             stop_linear_accel = read_input_float_register(18)
 
-            # wait for any previous worker thread to finish
+            # preempt any running worker thread so the new speed or stop takes effect at once
             if thread_running:
-                join worker_thread
+                kill worker_thread
                 thread_running = False
             end
 
@@ -353,7 +373,8 @@ def run_server():
             send_command_complete()
 
         else:
-            popup("Invalid command")
+            popup("Invalid command", error=True)
+            halt
 
         end
         sync()
