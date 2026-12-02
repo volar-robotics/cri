@@ -18,6 +18,15 @@ class RTDEClient:
     
     class RTDESyncFailedToStart(RuntimeError):
         pass
+
+    class RTDESetupFailed(RuntimeError):
+        pass
+
+    class ServerNotRunning(RuntimeError):
+        pass
+
+    # RTDE runtime_state value while the server program runs
+    RUNTIME_STATE_PLAYING = 2
     
     def __init__(self, ip='164.11.72.164'):
         self.set_units('millimeters', 'degrees')
@@ -35,24 +44,30 @@ class RTDEClient:
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
 
+    def _receive_running_state(self):
+        """Receives the server state and returns its command status, raising if the server program stopped.
+        """
+        self._state = self._con.receive()
+        # a protective stop, a halt or a stop from the pendant leaves the handshake register unchanged forever
+        if self._state.runtime_state != RTDEClient.RUNTIME_STATE_PLAYING:
+            raise RTDEClient.ServerNotRunning(
+                "RTDE server program not running (runtime_state = {})".format(self._state.runtime_state))
+        return self._state.output_int_register_0
+
     def _wait_for_command_complete(self):
         """Handles command completion handshaking with server.
         """
         # wait for command complete signal from server
-        self._state = self._con.receive()
-        command_status = self._state.output_int_register_0
+        command_status = self._receive_running_state()
         while command_status == 0:
-            self._state = self._con.receive()
-            command_status = self._state.output_int_register_0
+            command_status = self._receive_running_state()
         # send ack to server (reset command = 0)
         self._command.input_int_register_0 = 0
         self._con.send(self._command)
         # wait for command complete signal reset
-        self._state = self._con.receive()
-        command_status = self._state.output_int_register_0
+        command_status = self._receive_running_state()
         while command_status != 0:
-            self._state = self._con.receive()
-            command_status = self._state.output_int_register_0
+            command_status = self._receive_running_state()
 
     def set_units(self, linear, angular):
         """Sets linear and angular units.
@@ -86,13 +101,15 @@ class RTDEClient:
         if not self._con.negotiate_protocol_version(protocol=1):
             raise RTDEClient.RTDEProtocolNotSupported 
 
-        # set up RTDE recipes
-        self._con.send_output_setup(state_names, state_types)
-        self._command = self._con.send_input_setup(command_names, command_types)
-        self._params_vec_6d = self._con.send_input_setup(params_vec_6d_names, params_vec_6d_types)
-        self._params_vec_6d_2 = self._con.send_input_setup(params_vec_6d_2_names, params_vec_6d_2_types)        
-        self._params_1d = self._con.send_input_setup(params_1d_names, params_1d_types)
-        self._params_1d_2 = self._con.send_input_setup(params_1d_2_names, params_1d_2_types)
+        # set up RTDE recipes; the controller rejects a recipe (e.g. IN_USE when another client or a fieldbus
+        # holds the registers) by a False or None return, which would otherwise surface later as an AttributeError
+        if not self._con.send_output_setup(state_names, state_types):
+            raise RTDEClient.RTDESetupFailed("output recipe 'state'")
+        self._command = self._input_setup('command', command_names, command_types)
+        self._params_vec_6d = self._input_setup('params_vec_6d', params_vec_6d_names, params_vec_6d_types)
+        self._params_vec_6d_2 = self._input_setup('params_vec_6d_2', params_vec_6d_2_names, params_vec_6d_2_types)
+        self._params_1d = self._input_setup('params_1d', params_1d_names, params_1d_types)
+        self._params_1d_2 = self._input_setup('params_1d_2', params_1d_2_names, params_1d_2_types)
       
         # start RTDE interface
         if not self._con.send_start():
@@ -104,6 +121,15 @@ class RTDEClient:
 
         # get initial server state
         self._state = self._con.receive()
+
+    def _input_setup(self, recipe, names, types):
+        """Sets up one RTDE input recipe, raising if the controller rejects it.
+        """
+        data = self._con.send_input_setup(names, types)
+        if data is None:
+            raise RTDEClient.RTDESetupFailed(
+                "input recipe '{}' (registers in use by another client or fieldbus?)".format(recipe))
+        return data
 
     def move_joints(self, joint_angles):
         """Executes an immediate move to the specified joint angles.
@@ -157,7 +183,9 @@ class RTDEClient:
         via_pose, end_pose = (x, y, z, ax, ay, az)
         x, y, z specify a Cartesian position (mm)
         ax, ay, az specify an axis-angle rotation (rad)
-        """        
+        The move is timed by the linear speed and acceleration only: movec takes no duration, so the
+        angular limits do not apply.
+        """
         via_pose = np.array(via_pose, dtype=np.float64).ravel()
         via_pose[:3] *= self._scale_linear
         end_pose = np.array(end_pose, dtype=np.float64).ravel()
@@ -318,7 +346,8 @@ class RTDEClient:
         self._wait_for_command_complete()
 
     def set_angular_accel(self, accel):
-        """Sets the angular acceleration of the robot TCP (deg/s/s).
+        """Sets the TCP angular acceleration for move_linear and move_linear_speed, and the leading-joint
+        acceleration for move_joints (deg/s/s).
         """
         accel *= self._scale_angle
         self._command.input_int_register_0 = 7        
@@ -328,7 +357,7 @@ class RTDEClient:
         self._wait_for_command_complete()
 
     def set_angular_speed(self, speed):
-        """Sets the angular speed of the robot TCP (deg/s).
+        """Sets the TCP angular speed for move_linear and the leading-joint speed for move_joints (deg/s).
         """
         speed *= self._scale_angle
         self._command.input_int_register_0 = 8      
