@@ -552,6 +552,17 @@ class AsyncRobot(Robot):
     def move_circular(self, via_pose, end_pose, elbow=None):
         self.sync_robot.move_circular(via_pose, end_pose, elbow)
 
+    def _run_worker(self, move, *args):
+        """Runs move(*args) on a worker thread and queues its result, or the exception it raised.
+        """
+        def work():
+            try:
+                self._results.put(move(*args))
+            except Exception as e:
+                self._results.put(e)
+        self._worker = Thread(target=work)
+        self._worker.start()
+
     def async_move_joints(self, joint_angles):
         """Executes an immediate move to the specified joint angles.
         
@@ -562,10 +573,7 @@ class AsyncRobot(Robot):
         if self._busy:
             raise AsyncBusy  
         self._busy = True
-        self._worker = Thread(target=lambda joint_angles, results: \
-                              results.put(self.sync_robot.move_joints(joint_angles)), \
-                              args=(joint_angles, self._results))
-        self._worker.start()
+        self._run_worker(self.sync_robot.move_joints, joint_angles)
     
     def async_move_linear(self, pose, elbow=None):
         """Executes a linear/cartesian move from the current TCP pose to the
@@ -579,10 +587,7 @@ class AsyncRobot(Robot):
         if self._busy:
             raise AsyncBusy   
         self._busy = True
-        self._worker = Thread(target=lambda pose, elbow, results: \
-                              results.put(self.sync_robot.move_linear(pose, elbow)), \
-                              args=(pose, elbow, self._results))
-        self._worker.start()
+        self._run_worker(self.sync_robot.move_linear, pose, elbow)
 
     def async_move_circular(self, via_pose, end_pose, elbow=None):
         """Executes a movement in a circular path from the current TCP pose,
@@ -596,10 +601,7 @@ class AsyncRobot(Robot):
         if self._busy:
             raise AsyncBusy
         self._busy = True
-        self._worker = Thread(target=lambda via_pose, end_pose, elbow, results: \
-                              results.put(self.sync_robot.move_circular(via_pose, end_pose, elbow)),\
-                              args=(via_pose, end_pose, elbow, self._results))
-        self._worker.start()
+        self._run_worker(self.sync_robot.move_circular, via_pose, end_pose, elbow)
     
     def async_result(self):
         """Blocks for result of asynchronous operation.
@@ -609,6 +611,8 @@ class AsyncRobot(Robot):
         self._worker.join()
         result = self._results.get()
         self._busy = False
+        if isinstance(result, Exception):
+            raise result
         return result
     
     def async_done(self):
