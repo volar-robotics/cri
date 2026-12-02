@@ -50,6 +50,11 @@ def run_server():
     set_tcp(tcp)
     
     thread_running = False
+    # whether the running worker is a speed command with a return time
+    worker_bounded = False
+    # whether the running worker is the speed stream of command 11, and the number of command 11s received
+    stream_running = False
+    stream_count = 0
 
     # set up watchdog (period = 1000s)
     rtde_set_watchdog("input_int_register_0", 0.001, "PAUSE")
@@ -81,6 +86,12 @@ def run_server():
             joint_angles = [j0, j1, j2, j3, j4, j5]
 
             # wait for any previous worker thread to finish
+            # the speed stream never ends by itself: end it before any other command
+            if stream_running:
+                kill worker_thread
+                stream_running = False
+                thread_running = False
+            end
             if thread_running:
                 join worker_thread
                 thread_running = False
@@ -98,6 +109,7 @@ def run_server():
                 end                
                 thread_running = True
                 worker_thread = run move_joints_thread()
+                worker_bounded = False
             else:
                 # run command synchronously
                 movej(joint_angles, a=angular_accel, v=angular_speed, r=blend_radius)             
@@ -117,6 +129,12 @@ def run_server():
             pose = p[x, y, z, ax, ay, az]
  
             # wait for any previous worker thread to finish
+            # the speed stream never ends by itself: end it before any other command
+            if stream_running:
+                kill worker_thread
+                stream_running = False
+                thread_running = False
+            end
             if thread_running:
                 join worker_thread
                 thread_running = False
@@ -136,6 +154,7 @@ def run_server():
                 end
                 thread_running = True
                 worker_thread = run move_linear_thread()
+                worker_bounded = False
             else:
                 # run command synchronously
                 movel(pose, a=linear_accel, v=linear_speed, t=move_time, r=blend_radius)
@@ -163,6 +182,12 @@ def run_server():
             end_pose = p[x, y, z, ax, ay, az]
 
             # wait for any previous worker thread to finish
+            # the speed stream never ends by itself: end it before any other command
+            if stream_running:
+                kill worker_thread
+                stream_running = False
+                thread_running = False
+            end
             if thread_running:
                 join worker_thread
                 thread_running = False
@@ -181,6 +206,7 @@ def run_server():
                 end
                 thread_running = True
                 worker_thread = run move_circular_thread()
+                worker_bounded = False
             else:
                 # run command synchronously
                 movec(via_pose, end_pose, a=linear_accel, v=linear_speed, r=blend_radius)              
@@ -200,6 +226,12 @@ def run_server():
             tcp = p[x, y, z, ax, ay, az]
 
             # wait for any previous worker thread to finish
+            # the speed stream never ends by itself: end it before any other command
+            if stream_running:
+                kill worker_thread
+                stream_running = False
+                thread_running = False
+            end
             if thread_running:
                 join worker_thread
                 thread_running = False
@@ -277,9 +309,20 @@ def run_server():
             # read return time (<0 => unspecified)
             return_time = read_input_float_register(20)
 
-            # preempt any running worker thread so the new speed or stop takes effect at once
-            if thread_running:
+            # a speed command with a return time ends within it: wait for it, so that commands streamed at the
+            # control rate chain without braking; preempt anything else (an unbounded speed, a blended move) at once
+            # the speed stream never ends by itself: end it before any other command
+            if stream_running:
                 kill worker_thread
+                stream_running = False
+                thread_running = False
+            end
+            if thread_running:
+                if worker_bounded and return_time >= 0:
+                    join worker_thread
+                else:
+                    kill worker_thread
+                end
                 thread_running = False
             end
 
@@ -296,6 +339,7 @@ def run_server():
             end
             thread_running = True
             worker_thread = run move_joint_speed_thread()
+            worker_bounded = return_time >= 0
 
             # send command complete signal to client
             send_command_complete()
@@ -316,26 +360,44 @@ def run_server():
             # read return time (<0 => unspecified)
             return_time = read_input_float_register(20)
 
-            # preempt any running worker thread so the new speed or stop takes effect at once
-            if thread_running:
-                kill worker_thread
-                thread_running = False
-            end
-
-            # run command asynchronously on worker thread
-            global worker_move_linear_speed = move_linear_speed
-            global worker_move_linear_accel = move_linear_accel
-            global worker_move_angular_accel = angular_accel
-            global worker_return_time = return_time
-            thread move_linear_speed_thread():
-                if worker_return_time < 0:
-                    speedl(worker_move_linear_speed, a=worker_move_linear_accel, aRot=worker_move_angular_accel)
-                else:
-                    speedl(worker_move_linear_speed, a=worker_move_linear_accel, t=worker_return_time, aRot=worker_move_angular_accel)
+            # One persistent thread streams the latest speed with speedl every controller step, so that commands
+            # sent at the client's control rate change the speed without the thread restarting between them. The
+            # speed holds for return_time after the latest command (for ever when it is negative), then the thread
+            # commands zero speed until the next command. The main loop writes the stream_* globals; the thread
+            # only reads them.
+            stream_count = stream_count + 1
+            global stream_speed = move_linear_speed
+            global stream_accel = move_linear_accel
+            global stream_angular_accel = angular_accel
+            global stream_timeout = return_time
+            global stream_stamp = stream_count
+            if not stream_running:
+                if thread_running:
+                    kill worker_thread
+                    thread_running = False
                 end
+                thread speed_stream_thread():
+                    steptime = 0.008  # controller step of the CB3 (125 Hz); PolyScope 3.5 has no get_steptime
+                    last_stamp = -1
+                    elapsed = 0.0
+                    while True:
+                        if stream_stamp != last_stamp:
+                            last_stamp = stream_stamp
+                            elapsed = 0.0
+                        end
+                        if stream_timeout >= 0 and elapsed >= stream_timeout:
+                            speedl([0, 0, 0, 0, 0, 0], a=stream_accel, t=steptime, aRot=stream_angular_accel)
+                        else:
+                            speedl(stream_speed, a=stream_accel, t=steptime, aRot=stream_angular_accel)
+                        end
+                        elapsed = elapsed + steptime
+                    end
+                end
+                thread_running = True
+                stream_running = True
+                worker_bounded = False
+                worker_thread = run speed_stream_thread()
             end
-            thread_running = True
-            worker_thread = run move_linear_speed_thread()
 
             # send command complete signal to client
             send_command_complete()
@@ -345,6 +407,12 @@ def run_server():
             stop_joints_accel = read_input_float_register(18)
 
             # preempt any running worker thread so the new speed or stop takes effect at once
+            # the speed stream never ends by itself: end it before any other command
+            if stream_running:
+                kill worker_thread
+                stream_running = False
+                thread_running = False
+            end
             if thread_running:
                 kill worker_thread
                 thread_running = False
@@ -361,6 +429,12 @@ def run_server():
             stop_linear_accel = read_input_float_register(18)
 
             # preempt any running worker thread so the new speed or stop takes effect at once
+            # the speed stream never ends by itself: end it before any other command
+            if stream_running:
+                kill worker_thread
+                stream_running = False
+                thread_running = False
+            end
             if thread_running:
                 kill worker_thread
                 thread_running = False
